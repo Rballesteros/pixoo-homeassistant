@@ -10,6 +10,7 @@ import voluptuous as vol
 from PIL import Image
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_platform, config_validation as cv
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
@@ -20,7 +21,7 @@ from . import Pixoo
 from .pixoo64._colors import get_rgb, CSS4_COLORS, render_color
 from .const import DOMAIN, VERSION
 from .pages._pages import special_pages
-from .pixoo64 import API_DIVOOM, FontManager
+from .pixoo64 import API_DIVOOM, FontManager, PixooError
 from .pixoo64._gif import DEFAULT_MAX_FRAMES, decode_gif
 from .pixoo64._font import FONT_PICO_8, FONT_GICKO, FIVE_PIX, ELEVEN_PIX, CLOCK, PIX24
 
@@ -401,6 +402,9 @@ class Pixoo64(Entity):
             self.cancel_update_task()
         try:
             await self.hass.async_add_executor_job(draw)
+        except (PixooError, requests.exceptions.RequestException, OSError, ValueError, KeyError) as err:
+            # A clear message for the caller instead of a stack trace.
+            raise HomeAssistantError(f"Could not show the page: {err!r}") from err
         finally:
             if had_timer:
                 await self.async_schedule_next_page(duration.total_seconds())
