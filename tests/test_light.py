@@ -40,15 +40,34 @@ class TestDivoomLight(unittest.TestCase):
         self.pixoo.set_screen.assert_called_once_with(False)
 
     def test_update(self):
-        self.pixoo.get_state.return_value = True
-        self.pixoo.get_brightness.return_value = 100
+        self.pixoo.get_status.return_value = {'on': True, 'brightness': 100}
 
         self.light.update()
 
-        self.pixoo.get_state.assert_called_once()
-        self.pixoo.get_brightness.assert_called_once()
+        self.pixoo.get_status.assert_called_once()
         self.assertTrue(self.light.is_on)
         self.assertEqual(255, self.light.brightness)
+        self.assertFalse(self.light.assumed_state)
+
+    def test_update_keeps_brightness_the_panel_does_not_report(self):
+        self.pixoo.get_status.return_value = {'on': True, 'brightness': 40}
+        self.light.update()
+        self.pixoo.get_status.return_value = {'on': False, 'brightness': None}
+        self.light.update()
+
+        self.assertFalse(self.light.is_on)
+        self.assertEqual(102, self.light.brightness)
+
+    def test_update_assumes_state_without_on_off_report(self):
+        self.pixoo.get_status.return_value = {'on': None, 'brightness': 50}
+        self.light.update()
+        self.assertTrue(self.light.assumed_state)
+
+    def test_failed_command_does_not_change_state(self):
+        self.pixoo.set_screen.side_effect = RuntimeError("panel unreachable")
+        with self.assertRaises(RuntimeError):
+            self.light.turn_off()
+        self.assertIsNone(self.light.is_on)
 
     def test_supported_color_modes(self):
         self.assertEqual(ColorMode.BRIGHTNESS, self.light.supported_color_modes.pop())

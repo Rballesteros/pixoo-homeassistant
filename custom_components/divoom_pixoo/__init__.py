@@ -6,8 +6,8 @@ import logging
 
 from homeassistant.exceptions import ConfigEntryNotReady
 
-from .const import CURRENT_ENTRY_VERSION, DOMAIN, VERSION
-from .pixoo64 import Pixoo, FontManager
+from .const import CONF_API, CONF_API_HOST, CURRENT_ENTRY_VERSION, DOMAIN, VERSION
+from .pixoo64 import API_GENERATIONS, FontManager, Pixoo, PixooConnectionError, detect_api
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,11 +30,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     await async_detect_and_fix_old_entry(hass, entry)  # Tries to detect and fix old entries.
     _LOGGER.debug("Setting up entry %s.", entry.entry_id)
 
+    ip_address = entry.options.get('ip_address')
+    stored_api = entry.data.get(CONF_API) if entry.data.get(CONF_API_HOST) == ip_address else None
     try:
-        pix = await hass.async_add_executor_job(load_pixoo, entry.options.get('ip_address'))
+        pix = await hass.async_add_executor_job(load_pixoo, ip_address, stored_api)
     except Exception as e:
         _LOGGER.error("Error setting up Pixoo: %s", e)
         raise ConfigEntryNotReady  # Raising not ready instead of false will make HA try again later
+
+    if pix.api != stored_api:
+        # Remember the API generation so later setups don't probe again.
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_API: pix.api, CONF_API_HOST: ip_address})
 
     try:
         font_manager = await hass.async_add_executor_job(setup_font_manager, hass)
@@ -54,9 +61,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     return True
 
 
-def load_pixoo(ip_address: str):
-    """Load the Pixoo device. This is a blocking call."""
-    return Pixoo(ip_address)
+def load_pixoo(ip_address: str, api: str | None = None):
+    """Load the Pixoo device and check it answers. This is a blocking call.
+
+    Uses the stored API generation when given. If the panel doesn't answer on
+    it, the generation is detected again with a read-only probe.
+    """
+    if api in API_GENERATIONS:
+        pixoo = Pixoo(ip_address, api=api)
+        try:
+            pixoo.get_status()
+            return pixoo
+        except PixooConnectionError:
+            detected = detect_api(ip_address)  # Raises if nothing answers.
+            if detected == api:
+                raise
+            _LOGGER.warning("Pixoo at %s now answers on the %s API instead of %s", ip_address, detected, api)
+            api = detected
+    pixoo = Pixoo(ip_address, api=api)
+    pixoo.get_status()
+    return pixoo
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
@@ -80,7 +104,7 @@ async def async_detect_and_fix_old_entry(hass: HomeAssistant, config_entry: Conf
     """Detect old entry. Called for every entry when HA find the versions don't match."""
     if config_entry.options["pages_data"] and "page" in config_entry.options["pages_data"][0]:
         # Detected a v1 entry
-        config_entry.version = 1
+        hass.config_entries.async_update_entry(config_entry, version=1)
         await async_migrate_entry(hass, config_entry)
 
 
@@ -122,8 +146,7 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry):
                 new["pages_data"].append({"page_type": "clock", "id": old_page["clockId"][0]["number"]})
             elif "Fuel" in old_page:
                 new["pages_data"].append({"page_type": "fuel", **old_page["Fuel"][0]})
-        hass.config_entries.async_update_entry(config_entry, options=new)
-        config_entry.version = 2
+        hass.config_entries.async_update_entry(config_entry, options=new, version=2)
         _LOGGER.debug("Migrated config to version 2. New config: %s", config_entry.options)
 
     if config_entry.version != CURRENT_ENTRY_VERSION:

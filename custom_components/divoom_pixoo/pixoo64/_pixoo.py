@@ -1,15 +1,35 @@
 import base64
+import threading
+import time
 from datetime import timedelta
 from enum import IntEnum
 
 import requests
 from PIL import Image, ImageOps
 
+from ._api import (
+    PixooConnectionError,
+    PixooError,
+    PixooUnsupportedError,
+    api_url,
+    detect_api,
+    parse_response,
+    validate_payload,
+)
 from ._colors import get_rgb
 from ._font import retrieve_glyph, retrieve_glyph_width, FONT_GICKO, FONT_PICO_8, FIVE_PIX, ELEVEN_PIX, CLOCK, PIX24
 
 import logging
 _LOGGER = logging.getLogger(__name__)
+
+# A restart is assumed when PacketFlag goes backwards, or jumps by more than
+# this margin plus this many packets per second since the previous reply.
+REBOOT_FLAG_MARGIN = 1000
+REBOOT_FLAG_RATE = 2
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
 
 def clamp(value, minimum=0, maximum=255):
     if value > maximum:
@@ -61,13 +81,19 @@ class TextScrollDirection(IntEnum):
 
 
 class Pixoo:
-    __buffer = []
-    __buffers_send = 0
-    __counter = 0
     __refresh_counter_limit = 32
     timeout = 9
+    # Minimum time between two requests. The panel handles one request at a time.
+    min_request_interval = 0.25
 
-    def __init__(self, address, size=64, debug=False, refresh_connection_automatically=True):
+    def __init__(self, address, size=64, debug=False, refresh_connection_automatically=True, api=None):
+        """Create a Pixoo client.
+
+        api is API_LEGACY or API_DIVOOM. When it is None the generation is
+        detected now with a read-only probe; pass the stored value to skip that.
+        The chosen endpoint is used for every request: there is no runtime
+        fallback, and writes are never retried on another endpoint.
+        """
         assert size in [16, 32, 64], \
             'Invalid screen size in pixels given. ' \
             'Valid options are 16, 32, and 64'
@@ -80,21 +106,33 @@ class Pixoo:
         # Total number of pixels
         self.pixel_count = self.size * self.size
 
-        # Generate API URLs. Older firmware uses /post, newer Pixoo64 firmware
-        # may expose the API on port 9000.
-        self.__primary_url = 'http://{0}/post'.format(address)
-        self.__fallback_url = 'http://{0}:9000/divoom_api'.format(address)
-        self.__url = None
+        self.api = api if api is not None else detect_api(address)
+        self.__url = api_url(address, self.api)
+        self.__session = requests.Session()
+        self.__lock = threading.Lock()
+        self.__last_request_at = 0.0
+
+        # Drawing counter (PicID). Synced lazily before the first push.
+        self.__counter = 0
+        self.__counter_synced = False
+        self.__buffers_send = 0
+
+        # Restart detection: PacketFlag grows by about 2 per request and starts
+        # from the panel's clock when its HTTP server starts.
+        self.__last_packet_flag = None
+        self.__last_packet_flag_at = None
+        self.__restoring = False
+
+        # Which status reads this firmware supports ('all_conf' or 'split').
+        self.__status_source = None
+        self.__unsupported = set()
+
+        # Last intended state: what Home Assistant set, or what was last read
+        # from the panel. Re-applied after a detected restart.
+        self.__known = {}
 
         # Prefill the buffer
         self.fill()
-
-        # Retrieve the counter
-        self.__load_counter()
-
-        # Resetting if needed
-        if self.refresh_connection_automatically and self.__counter > self.__refresh_counter_limit:
-            self.__reset_counter()
 
 
     def clear(self, rgb: object = get_rgb("black")) -> object:
@@ -315,113 +353,124 @@ class Pixoo:
                   movement_speed=0,
                   direction=TextScrollDirection.LEFT):
 
-
         # Make sure the identifier is valid
-        identifier = clamp(identifier, 0, 19)
+        identifier = clamp(int(identifier), 0, 19)
 
-        response = self.__post({
+        self._request({
             'Command': 'Draw/SendHttpText',
             'TextId': identifier,
-            'x': xy[0],
-            'y': xy[1],
-            'dir': direction,
-            'font': font,
-            'TextWidth': width,
-            'speed': movement_speed,
-            'TextString': text,
+            'x': int(xy[0]),
+            'y': int(xy[1]),
+            'dir': int(direction),
+            'font': int(font),
+            'TextWidth': int(width),
+            'speed': int(movement_speed),
+            'TextString': str(text),
             'color': rgb_to_hex_color(color)
         })
 
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
-
     def set_brightness(self, brightness):
-        # This won't be possible
-        brightness = clamp(brightness, 0, 100)
-        response = self.__post({
+        brightness = clamp(int(brightness), 0, 100)
+        self._request({
             'Command': 'Channel/SetBrightness',
             'Brightness': brightness
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        if brightness > 0:
+            self.__known['brightness'] = brightness
 
     def set_channel(self, channel):
-        response = self.__post({
+        channel = int(channel)
+        self._request({
             'Command': 'Channel/SetIndex',
-            'SelectIndex': int(channel)
+            'SelectIndex': channel
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        self.__known['channel'] = channel
 
     def set_clock(self, clock_id):
-        response = self.__post({
+        clock_id = int(clock_id)
+        self._request({
             'Command': 'Channel/SetClockSelectId',
-            'ClockId': int(clock_id)
+            'ClockId': clock_id
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        # Selecting a clock face also switches the panel to the faces channel.
+        self.__known['clock'] = clock_id
+        self.__known['channel'] = int(Channel.FACES)
 
     def set_custom_channel(self, index):
         self.set_custom_page(index)
         self.set_channel(3)
 
     def set_custom_page(self, index):
-        response = self.__post({
+        self._request({
             'Command': 'Channel/SetCustomPageIndex',
-            'CustomPageIndex': index
+            'CustomPageIndex': int(index)
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
 
     def play_gif(self, gif_url):
-        response = self.__post({
+        self._request({
             'Command': 'Device/PlayTFGif',
             'FileType': 2,
-            'FileName': gif_url
+            'FileName': str(gif_url)
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
 
     def set_face(self, face_id):
         self.set_clock(face_id)
 
     def set_screen(self, on=True):
-        response = self.__post({
+        self._request({
             'Command': 'Channel/OnOffScreen',
             'OnOff': 1 if on else 0
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        self.__known['screen'] = 1 if on else 0
 
     def restart_device(self):
-        response = self.__post({
+        self._request({
             'Command': 'Device/SysReboot'
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        self.__counter_synced = False
+
+    def get_status(self):
+        """Read the screen state and brightness.
+
+        Returns {'on': bool or None, 'brightness': 0-100 or None}. None means
+        the firmware does not report that value. Legacy firmware reports both
+        in Channel/GetAllConf. Hardware-96 firmware answers GetAllConf with no
+        fields, so the screen state comes from Channel/GetOnOffScreen and the
+        brightness from Channel/GetClockInfo instead.
+        """
+        if self.__status_source != 'split':
+            data = self._request({'Command': 'Channel/GetAllConf'})
+            _LOGGER.debug("Device Data (%s): %s", self.address, data)
+            if 'LightSwitch' in data or 'Brightness' in data:
+                self.__status_source = 'all_conf'
+                on = data.get('LightSwitch')
+                brightness = data.get('Brightness')
+                status = {
+                    'on': on == 1 if _is_int(on) else None,
+                    'brightness': brightness if _is_int(brightness) else None,
+                }
+                self.__remember_status(status)
+                return status
+            _LOGGER.info(
+                "Pixoo at %s reports no status in Channel/GetAllConf; "
+                "using Channel/GetOnOffScreen and Channel/GetClockInfo", self.address)
+            self.__status_source = 'split'
+
+        on = self.__read_field('Channel/GetOnOffScreen', 'OnOff')
+        brightness = self.__read_field('Channel/GetClockInfo', 'Brightness')
+        status = {'on': None if on is None else on == 1, 'brightness': brightness}
+        if status['on'] is False or brightness == 0:
+            # Hardware-96 firmware reports brightness 0 while the screen is
+            # off. That is not the brightness setting, so don't report it.
+            status['brightness'] = None
+        self.__remember_status(status)
+        return status
 
     def get_state(self):
-        response = self.__post({
-            'Command': 'Channel/GetAllConf'
-        })
-        data = response.json()
-        _LOGGER.debug("Device Data (" + str(self.address) + "): " + str(data))
-        return data['LightSwitch'] == 1
+        return self.get_status()['on']
 
     def get_brightness(self):
-        response = self.__post({
-            'Command': 'Channel/GetAllConf'
-        })
-        data = response.json()
-        return data['Brightness']
+        return self.get_status()['brightness']
 
     def set_screen_off(self):
         self.set_screen(False)
@@ -430,77 +479,131 @@ class Pixoo:
         self.set_screen(True)
 
     def set_visualizer(self, equalizer_position):
-        response = self.__post({
+        self._request({
             'Command': 'Channel/SetEqPosition',
-            'EqPosition': equalizer_position
+            'EqPosition': int(equalizer_position)
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
 
     # buzz_time 	Working time of buzzer in one cycle in milliseconds
     # idle_time		Idle time of buzzer in one cycle in milliseconds
     # total_time	Working total time of buzzer in milliseconds
     # This is according to the Divoom Docs.
     def play_buzzer(self, buzz_cycle_time: timedelta, idle_cycle_time: timedelta, total_time: timedelta):
-        response = self.__post({
+        self._request({
             'Command': 'Device/PlayBuzzer',
-            'ActiveTimeInCycle': buzz_cycle_time.total_seconds() * 1000,
-            'OffTimeInCycle': idle_cycle_time.total_seconds() * 1000,
-            'PlayTotalTime': total_time.total_seconds()*1000
+            'ActiveTimeInCycle': round(buzz_cycle_time.total_seconds() * 1000),
+            'OffTimeInCycle': round(idle_cycle_time.total_seconds() * 1000),
+            'PlayTotalTime': round(total_time.total_seconds() * 1000)
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
 
     def __clamp_location(self, xy):
         return clamp(xy[0], 0, self.size - 1), clamp(xy[1], 0, self.size - 1)
 
-    def __error(self, error):
-        if self.debug:
-            print('[x] Error on request ' + str(self.__counter))
-            print(error)
+    def _request(self, payload):
+        """Validate, send and check one command; return the reply dict.
 
-    def __post(self, payload):
-        if self.__url == self.__fallback_url:
-            endpoints = [self.__fallback_url]
-        else:
-            endpoints = [self.__primary_url, self.__fallback_url]
-        last_error = None
-
-        for endpoint in endpoints:
+        Requests are serialized and spaced by min_request_interval. Raises a
+        PixooError subclass on any failure; invalid payloads are never sent.
+        """
+        body = validate_payload(payload)
+        command = payload['Command']
+        with self.__lock:
+            wait = self.min_request_interval - (time.monotonic() - self.__last_request_at)
+            if wait > 0:
+                time.sleep(wait)
             try:
-                response = requests.post(endpoint, json=payload, timeout=self.timeout)
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
-                last_error = error
-                if endpoint == self.__primary_url:
-                    _LOGGER.warning(
-                        "Pixoo API endpoint %s unavailable for %s, trying fallback endpoint %s",
-                        self.__primary_url,
-                        self.address,
-                        self.__fallback_url,
-                    )
-                    continue
-                raise
+                response = self.__session.post(
+                    self.__url, data=body, headers={'Content-Type': 'application/json'}, timeout=self.timeout)
+            except requests.exceptions.RequestException as error:
+                raise PixooConnectionError(f"Pixoo command {command} to {self.address} failed: {error}") from error
+            finally:
+                self.__last_request_at = time.monotonic()
+            data = parse_response(command, response)
+            restarted = self.__track_packet_flag(data)
 
-            if endpoint != self.__url:
-                self.__url = endpoint
-                _LOGGER.info("Selected Pixoo API endpoint %s for %s", self.__url, self.address)
-            return response
+        if restarted and not self.__restoring:
+            self.__handle_restart()
+            if command.split('/', 1)[1].startswith('Get'):
+                # Read again so the caller sees the restored state, not the defaults.
+                return self._request(payload)
+        return data
 
-        raise last_error
+    def __track_packet_flag(self, data):
+        """Record PacketFlag; return True if the panel looks like it restarted."""
+        flag = data.get('PacketFlag')
+        if not _is_int(flag):
+            return False
+        now = time.monotonic()
+        last, last_at = self.__last_packet_flag, self.__last_packet_flag_at
+        self.__last_packet_flag, self.__last_packet_flag_at = flag, now
+        if last is None:
+            return False
+        allowed = REBOOT_FLAG_MARGIN + REBOOT_FLAG_RATE * (now - last_at)
+        return flag < last or flag - last > allowed
 
-    def __load_counter(self):
-        response = self.__post({'Command': 'Draw/GetHttpGifId'})
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+    def __handle_restart(self):
+        """Re-apply the last intended state after the panel restarted."""
+        self.__counter_synced = False
+        known = dict(self.__known)
+        _LOGGER.warning("Pixoo at %s restarted; restoring %s", self.address, known or "nothing (no known state)")
+        self.__restoring = True
+        try:
+            if 'clock' in known:
+                self._request({'Command': 'Channel/SetClockSelectId', 'ClockId': known['clock']})
+            if 'channel' in known:
+                self._request({'Command': 'Channel/SetIndex', 'SelectIndex': known['channel']})
+            if 'brightness' in known:
+                self._request({'Command': 'Channel/SetBrightness', 'Brightness': known['brightness']})
+            if 'screen' in known:
+                self._request({'Command': 'Channel/OnOffScreen', 'OnOff': known['screen']})
+        except PixooError as error:
+            _LOGGER.warning("Could not restore Pixoo state after restart: %s", error)
+        finally:
+            self.__restoring = False
+
+    def __read_field(self, command, field):
+        """Read one integer field, or None if the firmware doesn't support it."""
+        if command in self.__unsupported:
+            return None
+        try:
+            data = self._request({'Command': command})
+        except PixooUnsupportedError:
+            _LOGGER.info("Pixoo at %s does not support %s", self.address, command)
+            self.__unsupported.add(command)
+            return None
+        value = data.get(field)
+        return value if _is_int(value) else None
+
+    def __remember_status(self, status):
+        if status['on'] is not None:
+            self.__known['screen'] = 1 if status['on'] else 0
+        if status['brightness'] and status['on'] is not False:
+            self.__known['brightness'] = status['brightness']
+
+    def __sync_counter(self):
+        """Start a PicID sequence the panel will accept."""
+        data = self._request({'Command': 'Draw/GetHttpGifId'})
+        pic_id = data.get('PicId')
+        if _is_int(pic_id) and not (self.refresh_connection_automatically and pic_id > self.__refresh_counter_limit):
+            self.__counter = pic_id
         else:
-            self.__counter = int(data['PicId'])
-            if self.debug:
-                print('[.] Counter loaded and stored: ' + str(self.__counter))
+            # Hardware-96 firmware acknowledges GetHttpGifId without a PicId,
+            # so start a fresh sequence and count locally.
+            self.__reset_counter()
+        self.__counter_synced = True
+        if self.debug:
+            print('[.] Counter loaded and stored: ' + str(self.__counter))
 
     def __send_buffer(self):
+        if self.debug:
+            self.__counter = self.__counter + 1
+            print(f'[.] Counter set to {self.__counter}')
+            # Simulate this too I suppose
+            self.__buffers_send = self.__buffers_send + 1
+            return
+
+        if not self.__counter_synced:
+            self.__sync_counter()
 
         # Add to the internal counter
         self.__counter = self.__counter + 1
@@ -510,40 +613,29 @@ class Pixoo:
             self.__reset_counter()
             self.__counter = 1
 
-        if self.debug:
-            print(f'[.] Counter set to {self.__counter}')
-            # Simulate this too I suppose
-            self.__buffers_send = self.__buffers_send + 1
-            return
-
-        # Encode the buffer to base64 encoding
-        response = self.__post({
-            'Command': 'Draw/SendHttpGif',
-            'PicNum': 1,
-            'PicWidth': self.size,
-            'PicOffset': 0,
-            'PicID': self.__counter,
-            'PicSpeed': 1000,
-            'PicData': str(base64.b64encode(bytearray(self.__buffer)).decode())
-        })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
-        else:
-            self.__buffers_send = self.__buffers_send + 1
-
-            if self.debug:
-                print(f'[.] Pushed {self.__buffers_send} buffers')
+        try:
+            self._request({
+                'Command': 'Draw/SendHttpGif',
+                'PicNum': 1,
+                'PicWidth': self.size,
+                'PicOffset': 0,
+                'PicID': self.__counter,
+                'PicSpeed': 1000,
+                'PicData': str(base64.b64encode(bytearray(self.__buffer)).decode())
+            })
+        except PixooError:
+            # Unknown whether the panel stored this ID; start clean next time.
+            self.__counter_synced = False
+            raise
+        self.__buffers_send = self.__buffers_send + 1
 
     def __reset_counter(self):
         if self.debug:
             print(f'[.] Resetting counter remotely')
-        response = self.__post({
+        self._request({
             'Command': 'Draw/ResetHttpGifId'
         })
-        data = response.json()
-        if data['error_code'] != 0:
-            self.__error(data)
+        self.__counter = 0
 
 
 __all__ = (Channel, ImageResampleMode, Pixoo, TextScrollDirection)

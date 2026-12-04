@@ -2,9 +2,9 @@ import os
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
 
 from custom_components.divoom_pixoo.pixoo64._bdf import FontManager, BdfFont
+from custom_components.divoom_pixoo.pixoo64 import API_LEGACY
 from custom_components.divoom_pixoo.pixoo64._pixoo import Pixoo
 
 
@@ -18,8 +18,8 @@ class TestBdfFonts(unittest.TestCase):
             "fonts",
         )
         self.fm = FontManager([fonts_dir])
-        with patch.object(Pixoo, "_Pixoo__load_counter"):
-            self.pixoo = Pixoo("127.0.0.1", size=64)
+        # A known API generation means the constructor makes no network calls.
+        self.pixoo = Pixoo("127.0.0.1", size=64, api=API_LEGACY)
 
     def test_font_lookups(self):
         """Test retrieving fonts by name with case-insensitivity and fallback."""

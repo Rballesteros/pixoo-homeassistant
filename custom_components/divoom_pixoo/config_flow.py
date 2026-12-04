@@ -5,9 +5,9 @@ from homeassistant.helpers.selector import ObjectSelector, ObjectSelectorConfig,
     DurationSelector, DurationSelectorConfig, NumberSelector, NumberSelectorConfig, NumberSelectorMode, SelectSelector, \
     SelectSelectorConfig, SelectSelectorMode
 
-from .const import DOMAIN, CURRENT_ENTRY_VERSION
+from .const import CONF_API, CONF_API_HOST, DOMAIN, CURRENT_ENTRY_VERSION
 import voluptuous as vol
-from . import load_pixoo
+from .pixoo64 import detect_api
 
 import logging
 
@@ -22,6 +22,7 @@ class ConfigFlowHandler(config_entries.ConfigFlow, config_entries.OptionsFlow, d
     VERSION = CURRENT_ENTRY_VERSION  # Version for new entries. Managed by HA
 
     def __init__(self, config_entry: ConfigEntry = None):
+        self._is_options_flow = config_entry is not None
         self.entry_options = config_entry.options if config_entry else {"ip_address": "", "scan_interval": "15",
                                                                         "pages_data": [{'page_type': 'PV', 'power': '{{ states.sensor.YOUR_SENSOR.state }}', 'storage': '{{ states.sensor.YOUR_SENSOR.state }}', 'discharge': '{{ states.sensor.YOUR_SENSOR.state }}', 'powerhousetotal': '{{ states.sensor.YOUR_SENSOR.state }}', 'vomNetz': '{{ states.sensor.YOUR_SENSOR.state }}', 'time': "{{ now().strftime('%H:%M') }}"}, {'page_type': 'components', 'components': [{'type': 'text', 'content': 'github/gickowtf', 'position': [0, 10], 'font': 'PICO_8', 'color': [255, 0, 0]}, {'type': 'text', 'content': 'Thx 4 Support', 'position': [0, 30], 'font': 'PICO_8', 'color': [255, 0, 0]}, {'type': 'image', 'image_path': '/config/custom_components/divoom_pixoo/img/haus.png', 'position': [30, 10]}]}, {'page_type': 'channel', 'id': 2}, {'page_type': 'clock', 'id': 39}]}
 
@@ -66,12 +67,16 @@ class ConfigFlowHandler(config_entries.ConfigFlow, config_entries.OptionsFlow, d
         errors = {}
         if user_input is not None and not user_input.get("dont_test", False):
             try:
-                pix = await self.hass.async_add_executor_job(load_pixoo, user_input.get('ip_address'))
+                # Read-only probe: finds which API generation the panel speaks.
+                api = await self.hass.async_add_executor_job(detect_api, user_input.get('ip_address'))
                 if await self.verify_unique_device(user_input.get('ip_address')):
-                    # TODO: Add config verification
-                    return self.async_create_entry(title="Divoom Pixoo 64", data=user_input,
-                                                   options=user_input)  # it's required to set
-                # data anyways since otherwise the option flow won't save the data. (HA bug?) PS: DATA ISN'T USED HERE.
+                    if self._is_options_flow:
+                        # Options flow: data becomes the new options. A changed address is
+                        # re-detected when the entry reloads.
+                        return self.async_create_entry(title="Divoom Pixoo 64", data=user_input,
+                                                       options=user_input)
+                    data = {**user_input, CONF_API: api, CONF_API_HOST: user_input.get('ip_address')}
+                    return self.async_create_entry(title="Divoom Pixoo 64", data=data, options=user_input)
                 else:
                     errors["ip_address"] = "already_configured"
             except Exception as e:

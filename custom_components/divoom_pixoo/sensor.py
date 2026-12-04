@@ -145,8 +145,9 @@ class Pixoo64(Entity):
                 self.schedule_update_ha_state()
                 try:
                     await self.hass.async_add_executor_job(self._render_page, self.page)
-                except:
-                    _LOGGER.error("Error rendering page for %s. Is the device connected to the network?", self._pixoo.address)
+                except Exception as err:
+                    # The next page is already scheduled, so rotation continues.
+                    _LOGGER.error("Error rendering page for %s: %s", self._pixoo.address, err)
             else:
                 self._current_page_index = (self._current_page_index + 1) % len(self._pages)
                 iteration_count += 1

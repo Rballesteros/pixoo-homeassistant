@@ -48,12 +48,13 @@ class DivoomLight(LightEntity):
         await self.hass.async_add_executor_job(self._set_on_with_kwargs, kwargs)
 
     def _set_on_with_kwargs(self, kwargs):
+        # Update the entity only after the panel accepted each command.
         if ATTR_BRIGHTNESS in kwargs:
-            self._brightness = kwargs[ATTR_BRIGHTNESS]
-            brightness_percent = int((self._brightness / 255.0) * 100)
-            self._pixoo.set_brightness(brightness_percent)
-        self._state = True
+            brightness = kwargs[ATTR_BRIGHTNESS]
+            self._pixoo.set_brightness(max(1, round(brightness / 255.0 * 100)))
+            self._brightness = brightness
         self._pixoo.set_screen(True)
+        self._state = True
 
     def turn_off(self, **kwargs):
         self._set_off()
@@ -62,8 +63,8 @@ class DivoomLight(LightEntity):
         await self.hass.async_add_executor_job(self._set_off)
 
     def _set_off(self):
-        self._state = False
         self._pixoo.set_screen(False)
+        self._state = False
 
     def update(self) -> None:
         self._update_state()
@@ -73,13 +74,19 @@ class DivoomLight(LightEntity):
 
     def _update_state(self) -> None:
         try:
-            self._state = self._pixoo.get_state()
-            brightness_percent = self._pixoo.get_brightness()
-            self._brightness = int((brightness_percent / 100.0) * 255)
-            self._set_available(True)
+            status = self._pixoo.get_status()
         except Exception as err:
             _LOGGER.debug("Unable to update light state: %s", err)
             self._set_available(False)
+            return
+        # A value the panel doesn't report keeps its last known value; the
+        # state is only assumed if the panel can't report on/off at all.
+        if status['on'] is not None:
+            self._state = status['on']
+        if status['brightness'] is not None:
+            self._brightness = round(status['brightness'] / 100.0 * 255)
+        self._attr_assumed_state = status['on'] is None
+        self._set_available(True)
 
     def _set_available(self, value: bool) -> None:
         self._available = value

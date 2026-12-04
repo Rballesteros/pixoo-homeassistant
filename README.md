@@ -57,6 +57,23 @@ instance.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://m
 **List of pages in YAML:** See below (Optional)
   
 
+### Pixoo-64 II (hardware 96) support
+
+Divoom ships two versions of the local API, depending on the hardware revision:
+
+| | Older Pixoo 64 | Pixoo-64 II (hardware 96) |
+|---|---|---|
+| Endpoint | port 80, `/post` | port 9000, `/divoom_api` |
+| Reply result field | `error_code` | `ReturnCode` |
+
+When you add the device, the integration probes both endpoints with a read-only command, then stores the one that answered. It uses only that endpoint from then on. It probes again only if the IP address changes or the stored endpoint stops answering at startup.
+
+On hardware 96, `Channel/GetAllConf` returns no settings. The light entity reads the screen state from `Channel/GetOnOffScreen` and the brightness from `Channel/GetClockInfo` instead, so changes made in the Divoom app still show up in Home Assistant.
+
+Every command is checked before it is sent: the command must be one the integration knows, and each field must have the right type. Hardware-96 firmware restarts when it receives some malformed commands.
+
+If the panel restarts anyway, the integration notices: its `PacketFlag` counter jumps. It then restores the last clock face, channel, brightness and screen state, and restarts the drawing counter.
+
 # Page Types & Configurations
 
   
