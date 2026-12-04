@@ -1,9 +1,11 @@
 from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode, LightEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 
 from . import DOMAIN, VERSION
 
+from .pixoo64 import PixooError
 from .pixoo64._pixoo import Pixoo
 import logging
 
@@ -45,7 +47,10 @@ class DivoomLight(LightEntity):
         self._set_on_with_kwargs(kwargs)
 
     async def async_turn_on(self, **kwargs):
-        await self.hass.async_add_executor_job(self._set_on_with_kwargs, kwargs)
+        try:
+            await self.hass.async_add_executor_job(self._set_on_with_kwargs, kwargs)
+        except PixooError as err:
+            raise HomeAssistantError(f"Could not turn on the Pixoo: {err}") from err
 
     def _set_on_with_kwargs(self, kwargs):
         # Update the entity only after the panel accepted each command.
@@ -60,7 +65,10 @@ class DivoomLight(LightEntity):
         self._set_off()
 
     async def async_turn_off(self, **kwargs):
-        await self.hass.async_add_executor_job(self._set_off)
+        try:
+            await self.hass.async_add_executor_job(self._set_off)
+        except PixooError as err:
+            raise HomeAssistantError(f"Could not turn off the Pixoo: {err}") from err
 
     def _set_off(self):
         self._pixoo.set_screen(False)

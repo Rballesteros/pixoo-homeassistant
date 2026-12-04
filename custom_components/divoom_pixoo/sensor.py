@@ -27,6 +27,11 @@ from .pixoo64._font import FONT_PICO_8, FONT_GICKO, FIVE_PIX, ELEVEN_PIX, CLOCK,
 
 _LOGGER = logging.getLogger(__name__)
 
+# Limits for user-supplied page data (pages can also arrive through the show_message service).
+MAX_COMPONENTS = 256
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_SIDE = 256
+
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
     async_add_entities([ Pixoo64(config_entry=config_entry, pixoo=hass.data[DOMAIN][config_entry.entry_id]["pixoo"]) ], True)
@@ -96,6 +101,8 @@ class Pixoo64(Entity):
     async def async_schedule_next_page(self, wait_time: float):
         _LOGGER.debug("Scheduling next page in %s seconds for %s", wait_time, self._pixoo.address)
 
+        wait_time = max(1.0, float(wait_time))  # A zero wait would spin the event loop.
+
         async def task():
             try:
                 await asyncio.sleep(wait_time)
@@ -107,6 +114,17 @@ class Pixoo64(Entity):
         self._update_task = self._config_entry.async_create_background_task(self.hass, task(), "pixoo-next-page-timer")
 
     async def _async_next_page(self):
+        """Show the next page. Whatever happens, make sure the rotation keeps going."""
+        timer_before = self._update_task
+        try:
+            await self._async_show_next_page()
+        except Exception:
+            _LOGGER.exception("Error showing the next page for %s", self._pixoo.address)
+        if self._update_task is timer_before and len(self._pages) > 0:
+            # Nothing was scheduled (every page disabled, or an error): try again later.
+            await self.async_schedule_next_page(self._scan_interval.total_seconds())
+
+    async def _async_show_next_page(self):
         if self.hass.data[DOMAIN][self._config_entry.entry_id]['available'] is False:
             _LOGGER.debug("Device is not available. Not updating.")
             self.schedule_update_ha_state()
@@ -137,8 +155,8 @@ class Pixoo64(Entity):
             if is_enabled:
                 try:
                     duration = int(Template(str(self.page.get('duration', self._scan_interval.total_seconds())), self.hass).async_render())
-                except TemplateError as e:
-                    _LOGGER.error("Template render error: %s", e)
+                except (TemplateError, ValueError, TypeError) as e:
+                    _LOGGER.error("Page duration could not be read, using the scan interval: %s", e)
                     duration = self._scan_interval.total_seconds()
 
                 await self.async_schedule_next_page(duration)
@@ -153,6 +171,11 @@ class Pixoo64(Entity):
                 iteration_count += 1
 
     def _render_page(self, page: dict):
+        # One draw at a time: the rotation and the services share the panel's buffer.
+        with self._pixoo.render_lock:
+            self._render_page_locked(page)
+
+    def _render_page_locked(self, page: dict):
         pixoo = self._pixoo
         pixoo.clear()
 
@@ -168,28 +191,28 @@ class Pixoo64(Entity):
             pixoo.push()
         elif page_type == "channel":
             try:
-                channel_id = Template(str(page['id']), self.hass).async_render()
+                channel_id = Template(str(page['id']), self.hass).render()
             except TemplateError as e:
                 _LOGGER.error(f"Error rendering channel id template: {e}")
                 channel_id = page['id']
             pixoo.set_custom_page(channel_id)            
         elif page_type == "visualizer":
             try:
-                visualizer_id = Template(str(page['id']), self.hass).async_render()
+                visualizer_id = Template(str(page['id']), self.hass).render()
             except TemplateError as e:
                 _LOGGER.error(f"Error rendering visualizer id template: {e}")
                 visualizer_id = page['id']
             pixoo.set_visualizer(visualizer_id)            
         elif page_type == "clock":
             try:
-                clock_id = Template(str(page['id']), self.hass).async_render()
+                clock_id = Template(str(page['id']), self.hass).render()
             except TemplateError as e:
                 _LOGGER.error(f"Error rendering clock id template: {e}")
                 clock_id = page['id']
             pixoo.set_clock(clock_id)
         elif page_type == "gif":
             try:
-                gif_url = Template(str(page['gif_url']), self.hass).async_render()
+                gif_url = Template(str(page['gif_url']), self.hass).render()
             except TemplateError as e:
                 _LOGGER.error(f"Error rendering gif url template: {e}")
                 gif_url = page['gif_url']
@@ -198,14 +221,14 @@ class Pixoo64(Entity):
             variables = page.get('variables', {})
             rendered_variables = {}
             for var_name in variables:
-                rendered_variables[var_name] = Template(str(variables[var_name]), self.hass).async_render()
+                rendered_variables[var_name] = Template(str(variables[var_name]), self.hass).render()
 
             components: list = page['components'].copy()  # Copy the list so we can add new items to it.
             for index, component in enumerate(components):
 
                 if component['type'] == "text":
                     try:
-                        rendered_text = str(Template(str(component['content']), self.hass).async_render(variables=rendered_variables))
+                        rendered_text = str(Template(str(component['content']), self.hass).render(variables=rendered_variables))
                     except TemplateError as e:
                         _LOGGER.error("Template render error: %s", e)
                         rendered_text = "Template Error"
@@ -223,17 +246,21 @@ class Pixoo64(Entity):
                     try:
                         if "image_path" in component:
                             # File
-                            rendered_image_path = Template(str(component['image_path']), self.hass).async_render(variables=rendered_variables)
+                            rendered_image_path = Template(str(component['image_path']), self.hass).render(variables=rendered_variables)
                             img = Image.open(rendered_image_path)
                         elif "image_url" in component:
                             # URL/Web
-                            rendered_image_path = Template(str(component['image_url']), self.hass).async_render(variables=rendered_variables)
-                            response = requests.get(rendered_image_path, timeout=pixoo.timeout)
-                            img = Image.open(BytesIO(response.content))
+                            rendered_image_path = Template(str(component['image_url']), self.hass).render(variables=rendered_variables)
+                            with requests.get(rendered_image_path, timeout=pixoo.timeout, stream=True) as response:
+                                response.raise_for_status()
+                                content = response.raw.read(MAX_IMAGE_BYTES + 1, decode_content=True)
+                            if len(content) > MAX_IMAGE_BYTES:
+                                raise ValueError(f"image is larger than {MAX_IMAGE_BYTES} bytes")
+                            img = Image.open(BytesIO(content))
                         elif "image_data" in component:
                             # Base64
                             # Use a website like https://base64.guru/converter/encode/image to encode the image.
-                            rendered_image_data = Template(str(component['image_data']), self.hass).async_render(variables=rendered_variables)
+                            rendered_image_data = Template(str(component['image_data']), self.hass).render(variables=rendered_variables)
                             img = Image.open(BytesIO(base64.b64decode(rendered_image_data)))
                         else:
                             continue
@@ -242,7 +269,7 @@ class Pixoo64(Entity):
                         # (If too big, it's handled in the _pixoo class)
 
                         # You can "see" the difference here: https://i.stack.imgur.com/bKlzT.png
-                        rendered_resample_mode = str(Template(str(component.get('resample_mode', "box")), self.hass).async_render(variables=rendered_variables)).lower()
+                        rendered_resample_mode = str(Template(str(component.get('resample_mode', "box")), self.hass).render(variables=rendered_variables)).lower()
                         if rendered_resample_mode == "nearest" or rendered_resample_mode == "pixel_art":
                             resample_mode = Image.NEAREST
                         elif rendered_resample_mode == "bilinear":
@@ -258,6 +285,8 @@ class Pixoo64(Entity):
 
                         width = component.get('width')
                         height = component.get('height')
+                        width = min(int(width), MAX_IMAGE_SIDE) if width else width
+                        height = min(int(height), MAX_IMAGE_SIDE) if height else height
 
                         if width and height:
                             img = img.resize((width, height), resample_mode)
@@ -271,23 +300,26 @@ class Pixoo64(Entity):
                         _LOGGER.error("Connection error: %s", e)
                     except TimeoutError as e:
                         _LOGGER.error("Timeout error: %s", e)
+                    except (requests.exceptions.RequestException, OSError, ValueError) as e:
+                        # Skip this image; the rest of the page is still drawn.
+                        _LOGGER.error("Could not load image: %s", e)
 
                 elif component['type'] == "rectangle":
                     try:
                         rendered_color = render_color(component.get('color'), self.hass, variables=rendered_variables)
 
                         position = [
-                            int(Template(str(position), self.hass).async_render(variables=rendered_variables)) for position in
+                            int(Template(str(position), self.hass).render(variables=rendered_variables)) for position in
                             component['position']
                         ]
                         size = [
-                            int(Template(str(size), self.hass).async_render(variables=rendered_variables)) for size in
+                            int(Template(str(size), self.hass).render(variables=rendered_variables)) for size in
                             component['size']
                         ]
 
                         size = (size[0] - 1, size[1] - 1)
 
-                        rendered_fill = bool(Template(str(component.get('filled', True)), self.hass).async_render(variables=rendered_variables))
+                        rendered_fill = bool(Template(str(component.get('filled', True)), self.hass).render(variables=rendered_variables))
 
                         if rendered_fill:
                             pixoo.draw_filled_rectangle(position, (position[0] + size[0], position[1] + size[1]), rendered_color)
@@ -301,7 +333,10 @@ class Pixoo64(Entity):
                         _LOGGER.error("Template render error: %s", e)
                 elif component["type"] == "templatable":
                     try:
-                        rendered_list = list(Template(str(component.get("template", [])), self.hass).async_render(variables=rendered_variables))
+                        rendered_list = list(Template(str(component.get("template", [])), self.hass).render(variables=rendered_variables))
+                        if len(components) + len(rendered_list) > MAX_COMPONENTS:
+                            _LOGGER.error("Page has more than %s components; ignoring the rest of a templatable.", MAX_COMPONENTS)
+                            continue
                         for item in rendered_list[::-1]:  # Reverse the list so that the order is correct.
                             components.insert(index + 1, item)
 
@@ -321,10 +356,15 @@ class Pixoo64(Entity):
         def draw():
             self._render_page(page_data)
 
-        await self.hass.async_add_executor_job(draw)
-        if self._update_task:
+        # Stop the rotation timer first so the next page can't start while the message is drawn.
+        had_timer = self._update_task is not None
+        if had_timer:
             self.cancel_update_task()
-            await self.async_schedule_next_page(duration.total_seconds())
+        try:
+            await self.hass.async_add_executor_job(draw)
+        finally:
+            if had_timer:
+                await self.async_schedule_next_page(duration.total_seconds())
 
     # Service to play the buzzer
     async def async_play_buzzer(self, buzz_cycle_time_millis: int = 500, idle_cycle_time_millis: int = 500, total_time: int = 3000):
@@ -340,6 +380,9 @@ class Pixoo64(Entity):
         await self.hass.async_add_executor_job(restart)
 
     async def update_page(self):
+        if getattr(self, 'page', None) is None:
+            return  # No page has been shown yet.
+
         def update_current_page():
             self._render_page(self.page)
 

@@ -172,7 +172,7 @@ def render_color(color: str | list | None, hass: HomeAssistant, default_color: t
     if variables is None:
         variables = {}
     try:
-        rendered_color = Template(str(color), hass).async_render(variables=variables)
+        rendered_color = Template(str(color), hass).render(variables=variables)
         if isinstance(rendered_color, list):
             rendered_color = tuple(rendered_color)
         elif rendered_color in CSS4_COLORS:

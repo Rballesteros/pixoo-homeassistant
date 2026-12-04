@@ -22,18 +22,18 @@ def fuel(pixoo, hass, page_data: dict, FONT_PICO_8, FONT_GICKO, FIVE_PIX, ELEVEN
     white = (255, 255, 255)  #date
     yellow = (255, 230, 0) #default bg + time
 
-    for key in page_data.keys():  # Convert all values to strings. Avoids problems.
-        page_data[key] = str(page_data[key])
+    # Convert all values to strings. Avoids problems. (A copy: page_data is the stored configuration.)
+    page_data = {key: str(value) for key, value in page_data.items()}
 
     try:
-        title = str(Template(page_data['title'], hass).async_render())
-        name1 = str(Template(page_data['name1'], hass).async_render())
-        price1 = str(Template(page_data['price1'], hass).async_render())
-        name2 = str(Template(page_data['name2'], hass).async_render())
-        price2 = str(Template(page_data['price2'], hass).async_render())
-        name3 = str(Template(page_data['name3'], hass).async_render())
-        price3 = str(Template(page_data['price3'], hass).async_render())
-        status = str(Template(page_data['status'], hass).async_render())
+        title = str(Template(page_data['title'], hass).render())
+        name1 = str(Template(page_data['name1'], hass).render())
+        price1 = str(Template(page_data['price1'], hass).render())
+        name2 = str(Template(page_data['name2'], hass).render())
+        price2 = str(Template(page_data['price2'], hass).render())
+        name3 = str(Template(page_data['name3'], hass).render())
+        price3 = str(Template(page_data['price3'], hass).render())
+        status = str(Template(page_data['status'], hass).render())
     except TemplateError as e:
         _LOGGER.error("Template render error: %s", e)
         return  # Stop execution if there is a template error

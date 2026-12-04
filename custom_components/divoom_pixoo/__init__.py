@@ -87,22 +87,25 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
     """Unload a config entry. Called by HA."""
     _LOGGER.debug("Unload entry %s.", entry.entry_id)
 
-    hass.data[DOMAIN][entry.entry_id]['update_listener']()  # Unlisten the update listener
-    del hass.data[DOMAIN][entry.entry_id]
-
-    return await hass.config_entries.async_unload_platforms(entry, ["light", "sensor"])
+    unloaded = await hass.config_entries.async_unload_platforms(entry, ["light", "sensor"])
+    if unloaded:
+        data = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+        if data and 'update_listener' in data:
+            data['update_listener']()  # Unlisten the update listener
+    return unloaded
 
 
 async def async_update_entry(hass: HomeAssistant, entry: ConfigEntry):
     # Called by HA when the config entry is updated. Reloads don't count!
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    # Let Home Assistant reload the entry, so a failed setup is retried and reported properly.
+    await hass.config_entries.async_reload(entry.entry_id)
     _LOGGER.debug("Updated entry %s.", entry.entry_id)
 
 
 async def async_detect_and_fix_old_entry(hass: HomeAssistant, config_entry: ConfigEntry):
     """Detect old entry. Called for every entry when HA find the versions don't match."""
-    if config_entry.options["pages_data"] and "page" in config_entry.options["pages_data"][0]:
+    pages = config_entry.options.get("pages_data")
+    if pages and isinstance(pages[0], dict) and "page" in pages[0]:
         # Detected a v1 entry
         hass.config_entries.async_update_entry(config_entry, version=1)
         await async_migrate_entry(hass, config_entry)

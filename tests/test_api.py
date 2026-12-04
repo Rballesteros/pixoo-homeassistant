@@ -53,8 +53,14 @@ class TestParseResponse(unittest.TestCase):
                     parse_response("X", FakeResponse(body))
                 self.assertNotIsInstance(caught.exception, PixooUnsupportedError)
 
+    def test_text_error_code_is_a_command_error(self):
+        # Legacy firmware answers some bad requests with a text error_code.
+        with self.assertRaises(PixooCommandError) as caught:
+            parse_response("X", FakeResponse({"error_code": "Request data illegal json"}))
+        self.assertIn("illegal json", str(caught.exception))
+
     def test_malformed_replies_are_protocol_errors(self):
-        for body in ({}, {"ReturnCode": True}, {"ReturnCode": "0"}, {"ReturnCode": 0.5}, [0],
+        for body in ({}, {"ReturnCode": True}, {"ReturnCode": 0.5}, [0],
                      ValueError("not json")):
             with self.subTest(body=body):
                 with self.assertRaises(PixooProtocolError):

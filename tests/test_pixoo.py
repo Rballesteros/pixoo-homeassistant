@@ -225,11 +225,11 @@ class TestPixooRestart(unittest.TestCase):
         panel = FakeHw96Panel()
         m.post(DIVOOM_URL, json=panel)
         pixoo = make_pixoo(API_DIVOOM)
+        pixoo.push()
         pixoo.set_clock(284)
         pixoo.set_channel(1)
         pixoo.set_brightness(30)
         pixoo.set_screen(True)
-        pixoo.push()
 
         panel.restart()
         panel.commands.clear()
@@ -268,11 +268,140 @@ class TestPixooRestart(unittest.TestCase):
         pixoo = make_pixoo(API_DIVOOM)
         pixoo.set_brightness(30)
 
-        panel.flag += 200  # other clients used the panel in between
+        panel.flag += 100  # other clients used the panel in between
         panel.commands.clear()
         pixoo.get_status()
 
         self.assertNotIn("Channel/SetBrightness", panel.names())
+
+    def test_restart_detected_on_a_write_keeps_the_new_value(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo(API_DIVOOM)
+        pixoo.set_brightness(30)
+        pixoo.set_screen(True)
+
+        panel.restart()
+        with self.assertLogs("custom_components.divoom_pixoo.pixoo64._pixoo", level="WARNING"):
+            pixoo.set_brightness(80)
+        self.assertEqual(80, panel.state["Brightness"])
+
+        panel.restart()
+        with self.assertLogs("custom_components.divoom_pixoo.pixoo64._pixoo", level="WARNING"):
+            pixoo.set_screen(False)
+        self.assertEqual(0, panel.state["OnOff"])
+        # The brightness set before the second restart was restored too.
+        self.assertEqual(80, panel.state["Brightness"])
+
+    def test_restart_detected_on_a_push_resends_the_frame(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo(API_DIVOOM)
+        pixoo.set_clock(284)
+        pixoo.set_brightness(30)
+        pixoo.push()  # A drawn page replaces the clock face.
+
+        panel.restart()
+        panel.commands.clear()
+        with self.assertLogs("custom_components.divoom_pixoo.pixoo64._pixoo", level="WARNING"):
+            pixoo.push()
+
+        names = panel.names()
+        # The old clock face is not put back over the frame, and the frame is the last thing sent.
+        self.assertNotIn("Channel/SetClockSelectId", names)
+        self.assertEqual("Draw/SendHttpGif", names[-1])
+        self.assertEqual(["Draw/SendHttpGif", "Channel/SetBrightness", "Draw/GetHttpGifId",
+                          "Draw/ResetHttpGifId", "Draw/SendHttpGif"], names)
+        self.assertEqual(1, panel.sent("Draw/SendHttpGif")[-1]["PicID"])
+        self.assertEqual(30, panel.state["Brightness"])
+
+    def test_restart_after_short_uptime_is_seen_after_a_failed_request(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo(API_DIVOOM)
+        pixoo.set_brightness(30)
+
+        # The panel is down for a moment, then back after only 2 minutes of previous uptime.
+        m.post(DIVOOM_URL, exc=requests.exceptions.ConnectionError)
+        with self.assertRaises(PixooConnectionError):
+            pixoo.get_status()
+        panel.restart(seconds_since_boot=120)
+        m.post(DIVOOM_URL, json=panel)
+
+        with self.assertLogs("custom_components.divoom_pixoo.pixoo64._pixoo", level="WARNING"):
+            status = pixoo.get_status()
+        self.assertEqual(30, status["brightness"])
+        self.assertEqual(30, panel.state["Brightness"])
+
+    def test_failed_request_alone_is_not_a_restart(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo(API_DIVOOM)
+        pixoo.set_brightness(30)
+        m.post(DIVOOM_URL, exc=requests.exceptions.ReadTimeout)
+        with self.assertRaises(PixooConnectionError):
+            pixoo.get_status()
+        m.post(DIVOOM_URL, json=panel)
+        panel.commands.clear()
+
+        pixoo.get_status()
+
+        self.assertNotIn("Channel/SetBrightness", panel.names())
+
+    def test_buzzer_and_reboot_are_not_sent_twice(self, m):
+        from datetime import timedelta
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo(API_DIVOOM)
+        pixoo.set_brightness(30)
+        panel.restart()
+        from tests import fake_panels
+        fake_panels._HANDLED.add("Device/PlayBuzzer")
+        try:
+            with self.assertLogs("custom_components.divoom_pixoo.pixoo64._pixoo", level="WARNING"):
+                pixoo.play_buzzer(timedelta(milliseconds=500), timedelta(milliseconds=500), timedelta(seconds=3))
+        finally:
+            fake_panels._HANDLED.discard("Device/PlayBuzzer")
+        self.assertEqual(1, len(panel.sent("Device/PlayBuzzer")))
+        self.assertEqual(
+            {"Command": "Device/PlayBuzzer", "ActiveTimeInCycle": 500, "OffTimeInCycle": 500, "PlayTotalTime": 3000},
+            panel.sent("Device/PlayBuzzer")[0])
+
+
+@requests_mock.Mocker()
+class TestPixooLimits(unittest.TestCase):
+
+    def test_huge_shapes_are_clipped(self, m):
+        import time
+        pixoo = make_pixoo(API_LEGACY)
+        started = time.monotonic()
+        pixoo.draw_filled_rectangle((-5, -5), (10 ** 9, 10 ** 9), (255, 0, 0))
+        pixoo.draw_line((0, 0), (10 ** 9, 10 ** 9), (0, 255, 0))
+        self.assertLess(time.monotonic() - started, 2)
+        buffer = pixoo._Pixoo__buffer
+        self.assertEqual([0, 255, 0], buffer[0:3])                 # line start
+        self.assertEqual([255, 0, 0], buffer[3:6])                 # filled by the rectangle
+        self.assertEqual(64 * 64 * 3, len(buffer))
+
+    def test_one_rejected_read_does_not_fail_the_status(self, m):
+        panel = FakeHw96Panel()
+
+        def reply(request, context):
+            data = panel(request, context)
+            if request.json()["Command"] == "Channel/GetClockInfo":
+                return {"ReturnCode": 1, "ReturnMessage": "command timeout"}
+            return data
+        m.post(DIVOOM_URL, json=reply)
+        pixoo = make_pixoo(API_DIVOOM)
+
+        self.assertEqual({"on": True, "brightness": None}, pixoo.get_status())
+
+    def test_legacy_reply_without_status_is_unknown_not_split(self, m):
+        m.post(LEGACY_URL, json={"error_code": 0})
+        pixoo = make_pixoo(API_LEGACY)
+        self.assertEqual({"on": None, "brightness": None}, pixoo.get_status())
+        m.post(LEGACY_URL, json=FakeLegacyPanel())
+        self.assertEqual({"on": True, "brightness": 80}, pixoo.get_status())
 
 
 if __name__ == '__main__':

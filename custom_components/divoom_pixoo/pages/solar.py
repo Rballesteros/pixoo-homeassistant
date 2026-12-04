@@ -1,26 +1,28 @@
 from homeassistant.helpers.template import Template
 from homeassistant.exceptions import TemplateError
 import logging
+import os
 
 _LOGGER = logging.getLogger(__name__)
 
 def solar(pixoo, hass, page_data, FONT_PICO_8, FONT_GICKO):
     pixoo.clear()
-    for key in page_data.keys():  # Convert all values to strings. Avoids problems.
-        page_data[key] = str(page_data[key])
+    # Convert all values to strings. Avoids problems. (A copy: page_data is the stored configuration.)
+    page_data = {key: str(value) for key, value in page_data.items()}
 
     try:
-        rendered_power = float(Template(page_data['power'], hass).async_render())
-        rendered_storage = float(Template(page_data['storage'], hass).async_render())
-        rendered_discharge = float(Template(page_data['discharge'], hass).async_render())
-        rendered_powerhousetotal = float(Template(page_data['powerhousetotal'], hass).async_render())
-        rendered_vomNetz = float(Template(page_data['vomNetz'], hass).async_render())
-        rendered_time = str(Template(page_data['time'], hass).async_render())
+        rendered_power = float(Template(page_data['power'], hass).render())
+        rendered_storage = float(Template(page_data['storage'], hass).render())
+        rendered_discharge = float(Template(page_data['discharge'], hass).render())
+        rendered_powerhousetotal = float(Template(page_data['powerhousetotal'], hass).render())
+        rendered_vomNetz = float(Template(page_data['vomNetz'], hass).render())
+        rendered_time = str(Template(page_data['time'], hass).render())
     except TemplateError as e:
         _LOGGER.error("Template render error: %s", e)
         return  # Stop execution if there is a template error
 
-    image_folder = "/config/custom_components/divoom_pixoo/img/"
+    # Next to this integration, wherever it is installed.
+    image_folder = os.path.join(os.path.dirname(os.path.dirname(__file__)), "img", "")
 
     battery_images = [
         (image_folder + "akku80-100.png", 80),

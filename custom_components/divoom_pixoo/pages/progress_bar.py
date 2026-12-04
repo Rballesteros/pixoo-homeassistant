@@ -21,18 +21,18 @@ def progress_bar(pixoo, hass, page_data: dict, FONT_PICO_8, FONT_GICKO, FIVE_PIX
     white = (255, 255, 255)
     blue = (0, 123, 255)
 
-    for key in page_data.keys():  # Convert all values to strings. Avoids problems.
-        page_data[key] = str(page_data[key])
+    # Convert all values to strings. Avoids problems. (A copy: page_data is the stored configuration.)
+    page_data = {key: str(value) for key, value in page_data.items()}
 
     try:
-        header = str(Template(page_data['header'], hass).async_render())
-        progress = int(Template(page_data['progress'], hass).async_render())
-        footer = str(Template(page_data['footer'], hass).async_render())
+        header = str(Template(page_data['header'], hass).render())
+        progress = int(Template(page_data['progress'], hass).render())
+        footer = str(Template(page_data['footer'], hass).render())
         # time_end, if provided
         time_end = re.sub(  # using CLOCK font, only /[0-9:]/ are allowed
             r"[^0-9:]",
             "",
-            str(Template(page_data.get("time_end", ""), hass).async_render()),
+            str(Template(page_data.get("time_end", ""), hass).render()),
         )
 
     except TemplateError as e:

@@ -8,6 +8,8 @@ import requests
 from PIL import Image, ImageOps
 
 from ._api import (
+    API_DIVOOM,
+    PixooCommandError,
     PixooConnectionError,
     PixooError,
     PixooUnsupportedError,
@@ -22,10 +24,21 @@ from ._font import retrieve_glyph, retrieve_glyph_width, FONT_GICKO, FONT_PICO_8
 import logging
 _LOGGER = logging.getLogger(__name__)
 
-# A restart is assumed when PacketFlag goes backwards, or jumps by more than
-# this margin plus this many packets per second since the previous reply.
-REBOOT_FLAG_MARGIN = 1000
+# Restart detection. PacketFlag starts from the panel's clock when its HTTP
+# server starts and then grows by about 2 per request. A restart is assumed
+# when it goes backwards, or jumps by more than REBOOT_FLAG_MARGIN plus
+# REBOOT_FLAG_RATE packets per second since the previous reply (room for other
+# clients). Right after a failed request any jump above
+# REBOOT_FLAG_MARGIN_AFTER_FAILURE counts.
+REBOOT_FLAG_MARGIN = 200
+REBOOT_FLAG_MARGIN_AFTER_FAILURE = 20
 REBOOT_FLAG_RATE = 2
+
+# Commands that are not sent a second time when a restart is detected on them.
+# Frame pushes are re-sent by the drawing code after the counter is re-synced.
+_NO_RESEND = frozenset({
+    'Draw/SendHttpGif', 'Draw/GetHttpGifId', 'Draw/ResetHttpGifId', 'Device/SysReboot', 'Device/PlayBuzzer',
+})
 
 
 def _is_int(value):
@@ -108,9 +121,13 @@ class Pixoo:
 
         self.api = api if api is not None else detect_api(address)
         self.__url = api_url(address, self.api)
-        self.__session = requests.Session()
         self.__lock = threading.Lock()
         self.__last_request_at = 0.0
+        self.__had_failure = False
+
+        # Held by callers for a whole draw (clear() ... push()), so two pages
+        # rendered from different threads don't mix in the shared buffer.
+        self.render_lock = threading.RLock()
 
         # Drawing counter (PicID). Synced lazily before the first push.
         self.__counter = 0
@@ -148,8 +165,10 @@ class Pixoo:
 
     def draw_filled_rectangle(self, top_left_xy=(0, 0), bottom_right_xy=(1, 1),
                               rgb=get_rgb("black")):
-        for y in range(top_left_xy[1], bottom_right_xy[1] + 1):
-            for x in range(top_left_xy[0], bottom_right_xy[0] + 1):
+        # Clip to the screen first: off-screen pixels are ignored anyway, and a
+        # huge rectangle would otherwise loop over every one of them.
+        for y in range(max(top_left_xy[1], 0), min(bottom_right_xy[1], self.size - 1) + 1):
+            for x in range(max(top_left_xy[0], 0), min(bottom_right_xy[0], self.size - 1) + 1):
                 self.draw_pixel((x, y), rgb)
 
     def draw_filled_rectangle_from_top_left_to_bottom_right_rgb(self,
@@ -209,6 +228,11 @@ class Pixoo:
 
     def draw_line(self, start_xy, stop_xy, rgb=get_rgb("white")):
         line = set()
+
+        # Keep far-off-screen endpoints within reach so the loop stays small.
+        low, high = -self.size, 2 * self.size
+        start_xy = (clamp(start_xy[0], low, high), clamp(start_xy[1], low, high))
+        stop_xy = (clamp(stop_xy[0], low, high), clamp(stop_xy[1], low, high))
 
         # Calculate the amount of steps needed between the points to draw a nice line
         amount_of_steps = minimum_amount_of_steps(start_xy, stop_xy)
@@ -405,6 +429,7 @@ class Pixoo:
             'Command': 'Channel/SetCustomPageIndex',
             'CustomPageIndex': int(index)
         })
+        self.__forget_shown()
 
     def play_gif(self, gif_url):
         self._request({
@@ -412,6 +437,7 @@ class Pixoo:
             'FileType': 2,
             'FileName': str(gif_url)
         })
+        self.__forget_shown()
 
     def set_face(self, face_id):
         self.set_clock(face_id)
@@ -451,6 +477,9 @@ class Pixoo:
                 }
                 self.__remember_status(status)
                 return status
+            if self.api != API_DIVOOM:
+                # Legacy firmware always has these fields; treat one odd reply as "unknown".
+                return {'on': None, 'brightness': None}
             _LOGGER.info(
                 "Pixoo at %s reports no status in Channel/GetAllConf; "
                 "using Channel/GetOnOffScreen and Channel/GetClockInfo", self.address)
@@ -483,6 +512,7 @@ class Pixoo:
             'Command': 'Channel/SetEqPosition',
             'EqPosition': int(equalizer_position)
         })
+        self.__forget_shown()
 
     # buzz_time 	Working time of buzzer in one cycle in milliseconds
     # idle_time		Idle time of buzzer in one cycle in milliseconds
@@ -504,29 +534,40 @@ class Pixoo:
 
         Requests are serialized and spaced by min_request_interval. Raises a
         PixooError subclass on any failure; invalid payloads are never sent.
+
+        If the reply shows the panel restarted, the last known state is
+        restored and the command is sent once more, so the caller's command is
+        what ends up applied (and a read returns the restored state).
         """
         body = validate_payload(payload)
         command = payload['Command']
+        data, restarted = self.__send(command, body)
+        if restarted and not self.__restoring:
+            self.__handle_restart()
+            if command not in _NO_RESEND:
+                data, _ = self.__send(command, body)
+        return data
+
+    def __send(self, command, body):
+        """Send one validated body; return (reply, restart_detected)."""
         with self.__lock:
             wait = self.min_request_interval - (time.monotonic() - self.__last_request_at)
             if wait > 0:
                 time.sleep(wait)
             try:
-                response = self.__session.post(
+                # A new connection per request: a kept-alive one goes stale when the panel restarts.
+                response = requests.post(
                     self.__url, data=body, headers={'Content-Type': 'application/json'}, timeout=self.timeout)
+                data = parse_response(command, response)
             except requests.exceptions.RequestException as error:
+                self.__had_failure = True
                 raise PixooConnectionError(f"Pixoo command {command} to {self.address} failed: {error}") from error
+            except PixooConnectionError:
+                self.__had_failure = True
+                raise
             finally:
                 self.__last_request_at = time.monotonic()
-            data = parse_response(command, response)
-            restarted = self.__track_packet_flag(data)
-
-        if restarted and not self.__restoring:
-            self.__handle_restart()
-            if command.split('/', 1)[1].startswith('Get'):
-                # Read again so the caller sees the restored state, not the defaults.
-                return self._request(payload)
-        return data
+            return data, self.__track_packet_flag(data)
 
     def __track_packet_flag(self, data):
         """Record PacketFlag; return True if the panel looks like it restarted."""
@@ -536,10 +577,14 @@ class Pixoo:
         now = time.monotonic()
         last, last_at = self.__last_packet_flag, self.__last_packet_flag_at
         self.__last_packet_flag, self.__last_packet_flag_at = flag, now
+        after_failure, self.__had_failure = self.__had_failure, False
         if last is None:
             return False
-        allowed = REBOOT_FLAG_MARGIN + REBOOT_FLAG_RATE * (now - last_at)
-        return flag < last or flag - last > allowed
+        if flag < last:
+            return True
+        if after_failure:
+            return flag - last > REBOOT_FLAG_MARGIN_AFTER_FAILURE
+        return flag - last > REBOOT_FLAG_MARGIN + REBOOT_FLAG_RATE * (now - last_at)
 
     def __handle_restart(self):
         """Re-apply the last intended state after the panel restarted."""
@@ -571,8 +616,17 @@ class Pixoo:
             _LOGGER.info("Pixoo at %s does not support %s", self.address, command)
             self.__unsupported.add(command)
             return None
+        except PixooCommandError as error:
+            # One rejected read shouldn't make the whole panel look offline.
+            _LOGGER.debug("Pixoo at %s rejected %s: %s", self.address, command, error)
+            return None
         value = data.get(field)
         return value if _is_int(value) else None
+
+    def __forget_shown(self):
+        """Something other than a clock face is on screen now: don't restore the old face after a restart."""
+        self.__known.pop('clock', None)
+        self.__known.pop('channel', None)
 
     def __remember_status(self, status):
         if status['on'] is not None:
@@ -602,32 +656,39 @@ class Pixoo:
             self.__buffers_send = self.__buffers_send + 1
             return
 
-        if not self.__counter_synced:
-            self.__sync_counter()
+        picture = str(base64.b64encode(bytearray(self.__buffer)).decode())
+        # Two attempts: if the panel turns out to have restarted while the
+        # frame was sent, the counter is re-synced and the frame sent again.
+        for _attempt in range(2):
+            if not self.__counter_synced:
+                self.__sync_counter()
 
-        # Add to the internal counter
-        self.__counter = self.__counter + 1
+            # Add to the internal counter
+            self.__counter = self.__counter + 1
 
-        # Check if we've passed the limit and reset the counter for the animation remotely
-        if self.refresh_connection_automatically and self.__counter >= self.__refresh_counter_limit:
-            self.__reset_counter()
-            self.__counter = 1
+            # Check if we've passed the limit and reset the counter for the animation remotely
+            if self.refresh_connection_automatically and self.__counter >= self.__refresh_counter_limit:
+                self.__reset_counter()
+                self.__counter = 1
 
-        try:
-            self._request({
-                'Command': 'Draw/SendHttpGif',
-                'PicNum': 1,
-                'PicWidth': self.size,
-                'PicOffset': 0,
-                'PicID': self.__counter,
-                'PicSpeed': 1000,
-                'PicData': str(base64.b64encode(bytearray(self.__buffer)).decode())
-            })
-        except PixooError:
-            # Unknown whether the panel stored this ID; start clean next time.
-            self.__counter_synced = False
-            raise
+            try:
+                self._request({
+                    'Command': 'Draw/SendHttpGif',
+                    'PicNum': 1,
+                    'PicWidth': self.size,
+                    'PicOffset': 0,
+                    'PicID': self.__counter,
+                    'PicSpeed': 1000,
+                    'PicData': picture
+                })
+            except PixooError:
+                # Unknown whether the panel stored this ID; start clean next time.
+                self.__counter_synced = False
+                raise
+            if self.__counter_synced:
+                break
         self.__buffers_send = self.__buffers_send + 1
+        self.__forget_shown()
 
     def __reset_counter(self):
         if self.debug:

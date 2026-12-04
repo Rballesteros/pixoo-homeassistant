@@ -175,6 +175,10 @@ def parse_response(command, response):
     codes = [data[key] for key in ("error_code", "ReturnCode") if key in data]
     if not codes:
         raise PixooProtocolError(f"Pixoo command {command} reply has no result code")
+    text_code = next((code for code in codes if isinstance(code, str)), None)
+    if text_code is not None:
+        # Legacy firmware reports some failures as text, e.g. "Request data illegal json".
+        raise PixooCommandError(command, text_code, text_code)
     if not all(_is_int(code) for code in codes):
         raise PixooProtocolError(f"Pixoo command {command} reply has a non-integer result code: {codes}")
 
