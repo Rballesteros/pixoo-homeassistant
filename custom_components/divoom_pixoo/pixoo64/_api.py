@@ -51,6 +51,10 @@ COMMAND_SCHEMAS = {
     "Device/PlayTFGif": {"FileType": int, "FileName": str},
     "Device/PlayBuzzer": {"ActiveTimeInCycle": int, "OffTimeInCycle": int, "PlayTotalTime": int},
     "Device/SysReboot": {},
+    "Tools/SetTimer": {"Minute": int, "Second": int, "Status": int},
+    "Tools/SetStopWatch": {"Status": int},
+    "Tools/SetScoreBoard": {"BlueScore": int, "RedScore": int},
+    "Tools/SetNoiseStatus": {"NoiseStatus": int},
     "Draw/GetHttpGifId": {},
     "Draw/ResetHttpGifId": {},
     "Draw/SendHttpGif": {

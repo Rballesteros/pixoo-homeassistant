@@ -20,7 +20,8 @@ from . import Pixoo
 from .pixoo64._colors import get_rgb, CSS4_COLORS, render_color
 from .const import DOMAIN, VERSION
 from .pages._pages import special_pages
-from .pixoo64 import FontManager
+from .pixoo64 import API_DIVOOM, FontManager
+from .pixoo64._gif import DEFAULT_MAX_FRAMES, decode_gif
 from .pixoo64._font import FONT_PICO_8, FONT_GICKO, FIVE_PIX, ELEVEN_PIX, CLOCK, PIX24
 
 
@@ -31,6 +32,21 @@ _LOGGER = logging.getLogger(__name__)
 MAX_COMPONENTS = 256
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_SIDE = 256
+GIF_CACHE_SIZE = 4
+
+
+def fetch_bytes(source: str, timeout: float) -> bytes:
+    """Read an http(s) URL or a local file, refusing anything over MAX_IMAGE_BYTES."""
+    if source.lower().startswith(("http://", "https://")):
+        with requests.get(source, timeout=timeout, stream=True) as response:
+            response.raise_for_status()
+            content = response.raw.read(MAX_IMAGE_BYTES + 1, decode_content=True)
+    else:
+        with open(source, "rb") as file:
+            content = file.read(MAX_IMAGE_BYTES + 1)
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError(f"{source} is larger than {MAX_IMAGE_BYTES} bytes")
+    return content
 
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry, async_add_entities):
@@ -216,7 +232,24 @@ class Pixoo64(Entity):
             except TemplateError as e:
                 _LOGGER.error(f"Error rendering gif url template: {e}")
                 gif_url = page['gif_url']
-            pixoo.play_gif(gif_url)
+            if pixoo.api == API_DIVOOM:
+                # Hardware 96 accepts a GIF URL but shows nothing, so decode it here and upload the frames.
+                frames, speed = self._load_gif(str(gif_url), page.get('max_frames', DEFAULT_MAX_FRAMES))
+                pixoo.push_animation(frames, speed)
+            else:
+                pixoo.play_gif(gif_url)
+        elif page_type == "noise_meter":
+            pixoo.set_noise_meter(True)
+        elif page_type == "scoreboard":
+            blue = Template(str(page.get('blue', 0)), self.hass).render()
+            red = Template(str(page.get('red', 0)), self.hass).render()
+            pixoo.set_scoreboard(int(float(blue)), int(float(red)))
+        elif page_type == "timer":
+            minutes = Template(str(page.get('minutes', 0)), self.hass).render()
+            seconds = Template(str(page.get('seconds', 0)), self.hass).render()
+            pixoo.set_timer(int(float(minutes)), int(float(seconds)))
+        elif page_type == "stopwatch":
+            pixoo.set_stopwatch(Template(str(page.get('action', 'start')), self.hass).render())
         elif page_type in ["custom", "components"]:
             variables = page.get('variables', {})
             rendered_variables = {}
@@ -251,12 +284,7 @@ class Pixoo64(Entity):
                         elif "image_url" in component:
                             # URL/Web
                             rendered_image_path = Template(str(component['image_url']), self.hass).render(variables=rendered_variables)
-                            with requests.get(rendered_image_path, timeout=pixoo.timeout, stream=True) as response:
-                                response.raise_for_status()
-                                content = response.raw.read(MAX_IMAGE_BYTES + 1, decode_content=True)
-                            if len(content) > MAX_IMAGE_BYTES:
-                                raise ValueError(f"image is larger than {MAX_IMAGE_BYTES} bytes")
-                            img = Image.open(BytesIO(content))
+                            img = Image.open(BytesIO(fetch_bytes(str(rendered_image_path), pixoo.timeout)))
                         elif "image_data" in component:
                             # Base64
                             # Use a website like https://base64.guru/converter/encode/image to encode the image.
@@ -344,6 +372,17 @@ class Pixoo64(Entity):
                         _LOGGER.error("Template render error: %s", e)
 
             pixoo.push()
+
+    def _load_gif(self, source: str, max_frames) -> tuple:
+        """Download and decode a GIF, remembering the last few so a rotation doesn't re-download them."""
+        cache = self.__dict__.setdefault('_gif_cache', {})
+        key = (source, int(max_frames))
+        if key not in cache:
+            frames = decode_gif(fetch_bytes(source, self._pixoo.timeout), self._pixoo.size, key[1])
+            while len(cache) >= GIF_CACHE_SIZE:
+                cache.pop(next(iter(cache)))
+            cache[key] = frames
+        return cache[key]
 
     # Service to show a message.
     async def async_show_message(self, page_data: dict, duration: int = -1):

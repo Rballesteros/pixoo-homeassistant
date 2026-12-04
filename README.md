@@ -298,6 +298,36 @@ Example:
 
 --------------
 
+**Pixoo-64 II (hardware 96):** these panels accept a GIF URL but show nothing, so on them the GIF is downloaded by Home Assistant, resized to 64x64 and uploaded frame by frame. `gif_url` may also be a local file path. Each frame takes about 1.5 seconds to upload, so the animation is reduced to `max_frames` frames (default 16, at most 40), picked evenly across the loop.
+
+```yaml
+- page_type: gif
+  gif_url: /config/www/party.gif
+  max_frames: 12
+  duration: 60
+```
+
+--------------
+
+## Pages: Noise meter, Scoreboard, Timer, Stopwatch
+*The panel's built-in tools. The noise meter uses the built-in microphone; the timer beeps at zero.*
+
+```yaml
+- page_type: noise_meter
+- page_type: scoreboard
+  blue: "{{ states('counter.blue') }}"
+  red: 2
+- page_type: timer
+  minutes: 5
+  seconds: 0
+- page_type: stopwatch
+  action: start   # start, stop or reset
+```
+
+They are most useful through the `show_message` service. The tool is stopped when the next page is shown.
+
+--------------
+
 ## Page: Channel
 *In Divoom app you can set three different custom channels which you can select here.*
 

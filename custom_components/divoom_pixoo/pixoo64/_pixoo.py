@@ -144,6 +144,10 @@ class Pixoo:
         self.__status_source = None
         self.__unsupported = set()
 
+        # A tool (noise meter, timer or stopwatch) that was started and has to
+        # be stopped before something else is shown: (command, stop fields).
+        self.__active_tool = None
+
         # Last intended state: what Home Assistant set, or what was last read
         # from the panel. Re-applied after a detected restart.
         self.__known = {}
@@ -412,6 +416,7 @@ class Pixoo:
 
     def set_clock(self, clock_id):
         clock_id = int(clock_id)
+        self.__stop_tool()
         self._request({
             'Command': 'Channel/SetClockSelectId',
             'ClockId': clock_id
@@ -425,6 +430,7 @@ class Pixoo:
         self.set_channel(3)
 
     def set_custom_page(self, index):
+        self.__stop_tool()
         self._request({
             'Command': 'Channel/SetCustomPageIndex',
             'CustomPageIndex': int(index)
@@ -432,6 +438,7 @@ class Pixoo:
         self.__forget_shown()
 
     def play_gif(self, gif_url):
+        self.__stop_tool()
         self._request({
             'Command': 'Device/PlayTFGif',
             'FileType': 2,
@@ -508,11 +515,90 @@ class Pixoo:
         self.set_screen(True)
 
     def set_visualizer(self, equalizer_position):
+        self.__stop_tool()
         self._request({
             'Command': 'Channel/SetEqPosition',
             'EqPosition': int(equalizer_position)
         })
         self.__forget_shown()
+
+    def set_noise_meter(self, on=True):
+        """Show the noise meter, which uses the panel's microphone."""
+        self.__start_tool('Tools/SetNoiseStatus', {'NoiseStatus': 1}, {'NoiseStatus': 0}, on)
+
+    def set_timer(self, minutes=0, seconds=0, start=True):
+        """Show a countdown timer. The panel beeps when it reaches zero."""
+        total = clamp(int(minutes), 0, 99) * 60 + clamp(int(seconds), 0, 5999)
+        fields = {'Minute': min(total // 60, 99), 'Second': total % 60}
+        self.__start_tool('Tools/SetTimer', {**fields, 'Status': 1}, {**fields, 'Status': 0}, start)
+
+    def set_stopwatch(self, action='start'):
+        """Show the stopwatch. action is 'start', 'stop' or 'reset'."""
+        action = str(action).strip().lower()
+        if action not in ('start', 'stop', 'reset'):
+            raise ValueError(f"Unknown stopwatch action {action!r}; use start, stop or reset")
+        if action == 'start':
+            self.__start_tool('Tools/SetStopWatch', {'Status': 1}, {'Status': 0}, True)
+        else:
+            self._request({'Command': 'Tools/SetStopWatch', 'Status': 0 if action == 'stop' else 2})
+            self.__active_tool = None
+            self.__forget_shown()
+
+    def set_scoreboard(self, blue=0, red=0):
+        """Show the scoreboard with the given scores (0-999)."""
+        self.__stop_tool()
+        self._request({
+            'Command': 'Tools/SetScoreBoard',
+            'BlueScore': clamp(int(blue), 0, 999),
+            'RedScore': clamp(int(red), 0, 999)
+        })
+        self.__forget_shown()
+
+    def push_animation(self, frames, speed=100):
+        """Upload an animation: frames is a list of size*size*3 RGB byte strings, speed is ms per frame.
+
+        Each frame is one request and takes about 1.5 s on hardware 96.
+        """
+        frames = list(frames)
+        if not 0 < len(frames) < 60:
+            raise ValueError(f"An animation needs 1 to 59 frames, got {len(frames)}")
+        self.__stop_tool()
+        # Every animation starts a fresh ID; all its frames share it.
+        self.__reset_counter()
+        self.__counter = 1
+        self.__counter_synced = True
+        try:
+            for offset, frame in enumerate(frames):
+                self._request({
+                    'Command': 'Draw/SendHttpGif',
+                    'PicNum': len(frames),
+                    'PicWidth': self.size,
+                    'PicOffset': offset,
+                    'PicID': self.__counter,
+                    'PicSpeed': clamp(int(speed), 20, 10000),
+                    'PicData': base64.b64encode(bytes(frame)).decode()
+                })
+                if not self.__counter_synced:
+                    raise PixooConnectionError(f"Pixoo at {self.address} restarted while an animation was uploaded")
+        except PixooError:
+            self.__counter_synced = False
+            raise
+        self.__forget_shown()
+
+    def __start_tool(self, command, start_fields, stop_fields, on):
+        self.__stop_tool()
+        self._request({'Command': command, **(start_fields if on else stop_fields)})
+        self.__active_tool = (command, stop_fields) if on else None
+        self.__forget_shown()
+
+    def __stop_tool(self):
+        """Stop a running noise meter, timer or stopwatch before showing something else."""
+        tool, self.__active_tool = self.__active_tool, None
+        if tool is not None:
+            try:
+                self._request({'Command': tool[0], **tool[1]})
+            except PixooCommandError as error:
+                _LOGGER.debug("Could not stop %s on %s: %s", tool[0], self.address, error)
 
     # buzz_time 	Working time of buzzer in one cycle in milliseconds
     # idle_time		Idle time of buzzer in one cycle in milliseconds
@@ -589,6 +675,7 @@ class Pixoo:
     def __handle_restart(self):
         """Re-apply the last intended state after the panel restarted."""
         self.__counter_synced = False
+        self.__active_tool = None
         known = dict(self.__known)
         _LOGGER.warning("Pixoo at %s restarted; restoring %s", self.address, known or "nothing (no known state)")
         self.__restoring = True
@@ -656,6 +743,7 @@ class Pixoo:
             self.__buffers_send = self.__buffers_send + 1
             return
 
+        self.__stop_tool()
         picture = str(base64.b64encode(bytearray(self.__buffer)).decode())
         # Two attempts: if the panel turns out to have restarted while the
         # frame was sent, the counter is re-synced and the frame sent again.

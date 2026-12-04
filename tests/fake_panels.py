@@ -79,6 +79,7 @@ _HANDLED = {
     "Channel/SetBrightness", "Channel/SetIndex", "Channel/SetClockSelectId", "Channel/SetCustomPageIndex",
     "Channel/OnOffScreen", "Channel/SetEqPosition", "Draw/GetHttpGifId", "Draw/ResetHttpGifId",
     "Draw/SendHttpGif", "Draw/SendHttpText",
+    "Tools/SetTimer", "Tools/SetStopWatch", "Tools/SetScoreBoard", "Tools/SetNoiseStatus",
 }
 
 
