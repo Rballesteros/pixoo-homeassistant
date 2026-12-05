@@ -303,7 +303,8 @@ class Pixoo64(Entity):
                         position = component.get('position', [0, 0])
                         scrolling_texts.append({
                             "text": rendered_text,
-                            "xy": (min(max(int(position[0]), 0), 63), min(max(int(position[1]), 0), 63)),
+                            # A slightly negative y lifts a font whose glyphs sit below their origin.
+                            "xy": (min(max(int(position[0]), 0), 63), min(max(int(position[1]), -16), 63)),
                             "color": rendered_color,
                             "identifier": len(scrolling_texts) + 1,
                             "font": min(max(int(component.get('font', 2)), 0), MAX_PANEL_FONT),
