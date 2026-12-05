@@ -174,6 +174,8 @@ A components page  turns your Pixoo into your canvas!  You can tie multiple text
 | height             |      No       |             | If none is selected, the image will be at it's original size. If one is selected, it will become the longest side. Proportional     |
 | width              |      No       |             | If none is selected, the image will be at it's original size. If one is selected, it will become the longest side. Proportional     |
 | resample_mode      |      No       | `box`       | `box`, `nearest`, `bilinear`, `hamming`, `bicubic`, `lanczos`                                                                       |
+| crop               |      No       |             | Part of the image to keep before resizing: `[left, top, right, bottom]` as fractions of the original, e.g. `[0, 0, 0.5, 1]` is the left half |
+| sharpen            |      No       | `1`         | Sharpening after resizing: `1` leaves the image as is, up to `3`                                                                     |
 
 Example
 ```yaml

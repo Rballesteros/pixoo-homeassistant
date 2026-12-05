@@ -7,7 +7,7 @@ from io import BytesIO
 
 import requests
 import voluptuous as vol
-from PIL import Image
+from PIL import Image, ImageEnhance
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -37,6 +37,17 @@ MAX_SCROLLING_TEXT_LENGTH = 200
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_SIDE = 256
 GIF_CACHE_SIZE = 4
+
+
+def crop_image(img: Image.Image, crop) -> Image.Image:
+    """Cut out part of an image. crop is [left, top, right, bottom] as fractions (0 to 1) of the original."""
+    left, top, right, bottom = (min(max(float(value), 0.0), 1.0) for value in crop)
+    if right <= left or bottom <= top:
+        raise ValueError(f"crop {list(crop)} leaves nothing of the image")
+    width, height = img.size
+    box = (int(left * width), int(top * height), max(int(right * width), int(left * width) + 1),
+           max(int(bottom * height), int(top * height) + 1))
+    return img.crop(box)
 
 
 def fetch_bytes(source: str, timeout: float) -> bytes:
@@ -336,6 +347,9 @@ class Pixoo64(Entity):
                         else:
                             resample_mode = Image.BOX
 
+                        if component.get('crop'):
+                            img = crop_image(img, component['crop'])
+
                         width = component.get('width')
                         height = component.get('height')
                         width = min(int(width), MAX_IMAGE_SIDE) if width else width
@@ -346,6 +360,10 @@ class Pixoo64(Entity):
                         elif width or height:
                             img.thumbnail((100 if not width else width, 100 if not height else height), resample_mode)
 
+                        sharpen = min(max(float(component.get('sharpen', 1)), 0.0), 3.0)
+                        if sharpen != 1:
+                            img = ImageEnhance.Sharpness(img.convert('RGB')).enhance(sharpen)
+
                         pixoo.draw_image(img, tuple(component['position']), image_resample_mode=resample_mode)
                     except TemplateError as e:
                         _LOGGER.error("Template render error: %s", e)
@@ -353,7 +371,7 @@ class Pixoo64(Entity):
                         _LOGGER.error("Connection error: %s", e)
                     except TimeoutError as e:
                         _LOGGER.error("Timeout error: %s", e)
-                    except (requests.exceptions.RequestException, OSError, ValueError) as e:
+                    except (requests.exceptions.RequestException, OSError, ValueError, TypeError) as e:
                         # Skip this image; the rest of the page is still drawn.
                         _LOGGER.error("Could not load image: %s", e)
 

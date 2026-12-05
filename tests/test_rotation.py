@@ -83,3 +83,17 @@ class TestRotation(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestCropImage(unittest.TestCase):
+
+    def test_fractions_select_a_box(self):
+        from PIL import Image
+        img = Image.new("RGB", (640, 360))
+        self.assertEqual((360, 360), sensor_module.crop_image(img, [0.03125, 0, 0.59375, 1]).size)
+        self.assertEqual((640, 360), sensor_module.crop_image(img, [-1, 0, 2, 1]).size)
+
+    def test_empty_crop_is_rejected(self):
+        from PIL import Image
+        with self.assertRaises(ValueError):
+            sensor_module.crop_image(Image.new("RGB", (64, 64)), [0.5, 0, 0.5, 1])
