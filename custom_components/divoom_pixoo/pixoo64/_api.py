@@ -64,6 +64,7 @@ COMMAND_SCHEMAS = {
         "TextId": int, "x": int, "y": int, "dir": int, "font": int, "TextWidth": int, "speed": int,
         "TextString": str, "color": str,
     },
+    "Draw/ClearHttpText": {},
 }
 
 

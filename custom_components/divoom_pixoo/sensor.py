@@ -31,6 +31,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # Limits for user-supplied page data (pages can also arrive through the show_message service).
 MAX_COMPONENTS = 256
+MAX_SCROLLING_TEXTS = 4
+MAX_SCROLLING_TEXT_LENGTH = 200
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_SIDE = 256
 GIF_CACHE_SIZE = 4
@@ -258,6 +260,7 @@ class Pixoo64(Entity):
                 rendered_variables[var_name] = Template(str(variables[var_name]), self.hass).render()
 
             components: list = page['components'].copy()  # Copy the list so we can add new items to it.
+            scrolling_texts = []  # Sent after the frame: the panel draws and scrolls these itself.
             for index, component in enumerate(components):
 
                 if component['type'] == "text":
@@ -275,6 +278,26 @@ class Pixoo64(Entity):
                     align = component.get('align', "").lower()
 
                     pixoo.draw_text(rendered_text, tuple(component['position']), rendered_color, font, align)
+
+                elif component['type'] == "scrolling_text":
+                    try:
+                        rendered_text = str(Template(str(component['content']), self.hass).render(variables=rendered_variables))
+                        rendered_color = render_color(component.get('color'), self.hass, variables=rendered_variables)
+                    except TemplateError as e:
+                        _LOGGER.error("Template render error: %s", e)
+                        continue
+                    rendered_text = rendered_text.strip()[:MAX_SCROLLING_TEXT_LENGTH]
+                    if rendered_text and len(scrolling_texts) < MAX_SCROLLING_TEXTS:
+                        position = component.get('position', [0, 0])
+                        scrolling_texts.append({
+                            "text": rendered_text,
+                            "xy": (min(max(int(position[0]), 0), 63), min(max(int(position[1]), 0), 63)),
+                            "color": rendered_color,
+                            "identifier": len(scrolling_texts) + 1,
+                            "font": min(max(int(component.get('font', 2)), 0), 7),
+                            "width": min(max(int(component.get('width', 64)), 16), 64),
+                            "movement_speed": min(max(int(component.get('speed', 100)), 1), 1000),
+                        })
 
                 elif component['type'] == "image":
                     try:
@@ -373,6 +396,8 @@ class Pixoo64(Entity):
                         _LOGGER.error("Template render error: %s", e)
 
             pixoo.push()
+            for scrolling_text in scrolling_texts:
+                pixoo.send_text(**scrolling_text)
 
     def _load_gif(self, source: str, max_frames) -> tuple:
         """Download and decode a GIF, remembering the last few so a rotation doesn't re-download them."""

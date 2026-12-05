@@ -185,6 +185,20 @@ Example
 ```
 
 
+#### Component: Scrolling text
+
+Text the panel draws and scrolls by itself, on top of the page, using its built-in fonts. Use it for text that is too long for the screen. It is removed when the next page is shown. A page can have up to 4.
+
+```yaml
+- type: scrolling_text
+  position: [0, 48]
+  content: "{{ state_attr('media_player.living_room', 'media_title') }}"
+  color: white
+  font: 2        # built-in panel font, 0 to 7
+  width: 64      # width of the text area, 16 to 64; longer text scrolls
+  speed: 100     # milliseconds per step; lower is faster
+```
+
 #### Component: Rectangle
 
 | **Config Options** | **required** | **Default** | **Values**                                                           | 

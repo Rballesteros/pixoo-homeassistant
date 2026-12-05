@@ -153,3 +153,38 @@ class TestAnimationAndTools(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@requests_mock.Mocker()
+class TestScrollingText(unittest.TestCase):
+
+    def test_text_is_cleared_before_the_next_frame(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo()
+        pixoo.push()
+        pixoo.send_text("A long title", (0, 48), (255, 255, 255), 1, 2, 64, 100)
+        panel.commands.clear()
+
+        pixoo.push()
+        pixoo.push()
+
+        self.assertEqual({"Command": "Draw/ClearHttpText"}, panel.commands[0])
+        self.assertEqual(1, len(panel.sent("Draw/ClearHttpText")))
+
+    def test_nothing_to_clear(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        pixoo = make_pixoo()
+        pixoo.push()
+        pixoo.clear_text()
+        self.assertEqual([], panel.sent("Draw/ClearHttpText"))
+
+    def test_text_payload(self, m):
+        panel = FakeHw96Panel()
+        m.post(DIVOOM_URL, json=panel)
+        make_pixoo().send_text("Title", (0, 48), (255, 200, 0), 1, 2, 64, 80)
+        self.assertEqual({
+            "Command": "Draw/SendHttpText", "TextId": 1, "x": 0, "y": 48, "dir": 0, "font": 2,
+            "TextWidth": 64, "speed": 80, "TextString": "Title", "color": "#FFC800",
+        }, panel.sent("Draw/SendHttpText")[0])

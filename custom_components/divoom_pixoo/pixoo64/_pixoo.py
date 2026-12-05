@@ -147,6 +147,7 @@ class Pixoo:
         # A tool (noise meter, timer or stopwatch) that was started and has to
         # be stopped before something else is shown: (command, stop fields).
         self.__active_tool = None
+        self.__text_shown = False
 
         # Last intended state: what Home Assistant set, or what was last read
         # from the panel. Re-applied after a detected restart.
@@ -396,6 +397,17 @@ class Pixoo:
             'TextString': str(text),
             'color': rgb_to_hex_color(color)
         })
+        # The text stays over whatever is drawn next until it is cleared.
+        self.__text_shown = True
+
+    def clear_text(self):
+        """Remove text sent with send_text. Does nothing when none is showing."""
+        shown, self.__text_shown = self.__text_shown, False
+        if shown:
+            try:
+                self._request({'Command': 'Draw/ClearHttpText'})
+            except PixooCommandError as error:
+                _LOGGER.debug("Could not clear text on %s: %s", self.address, error)
 
     def set_brightness(self, brightness):
         brightness = clamp(int(brightness), 0, 100)
@@ -592,7 +604,8 @@ class Pixoo:
         self.__forget_shown()
 
     def __stop_tool(self):
-        """Stop a running noise meter, timer or stopwatch before showing something else."""
+        """Stop a running noise meter, timer or stopwatch, and clear scrolling text, before showing something else."""
+        self.clear_text()
         tool, self.__active_tool = self.__active_tool, None
         if tool is not None:
             try:
