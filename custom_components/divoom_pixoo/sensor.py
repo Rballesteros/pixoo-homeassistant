@@ -32,6 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 # Limits for user-supplied page data (pages can also arrive through the show_message service).
 MAX_COMPONENTS = 256
 MAX_SCROLLING_TEXTS = 4
+MAX_PANEL_FONT = 255  # Divoom documents 0 to 7; its app uses higher numbers
 MAX_SCROLLING_TEXT_LENGTH = 200
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_SIDE = 256
@@ -294,7 +295,7 @@ class Pixoo64(Entity):
                             "xy": (min(max(int(position[0]), 0), 63), min(max(int(position[1]), 0), 63)),
                             "color": rendered_color,
                             "identifier": len(scrolling_texts) + 1,
-                            "font": min(max(int(component.get('font', 2)), 0), 7),
+                            "font": min(max(int(component.get('font', 2)), 0), MAX_PANEL_FONT),
                             "width": min(max(int(component.get('width', 64)), 16), 64),
                             "movement_speed": min(max(int(component.get('speed', 100)), 1), 1000),
                         })

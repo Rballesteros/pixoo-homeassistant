@@ -194,7 +194,7 @@ Text the panel draws and scrolls by itself, on top of the page, using its built-
   position: [0, 48]
   content: "{{ state_attr('media_player.living_room', 'media_title') }}"
   color: white
-  font: 2        # built-in panel font, 0 to 7
+  font: 2        # built-in panel font number (Divoom documents 0 to 7)
   width: 64      # width of the text area, 16 to 64; longer text scrolls
   speed: 100     # milliseconds per step; lower is faster
 ```
